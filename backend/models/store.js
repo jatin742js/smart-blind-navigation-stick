@@ -5,6 +5,7 @@ import { firebaseInitializationError, firestore } from '../config/firebase.js';
 const now = () => new Date().toISOString();
 const STATE_KEYS = ['users', 'contacts', 'devices', 'locations', 'sensorReadings', 'events', 'notifications', 'settings'];
 const ARRAY_STATE_KEYS = new Set(STATE_KEYS.filter((key) => key !== 'settings'));
+const OPTIONAL_STATE_KEYS = new Set(['settings']);
 const demoLocation = { latitude: 30.3165, longitude: 78.0322, accuracy: 8.5, speed: 0.8, gpsStatus: 'available', timestamp: '2026-09-17T09:42:00.000Z' };
 
 const clone = (value) => structuredClone(value);
@@ -98,19 +99,43 @@ class DemoStore {
     try {
       const snapshot = await collection.get();
       const loaded = new Set();
+      const repair = new Set();
       for (const document of snapshot.docs) {
         if (!STATE_KEYS.includes(document.id)) continue;
-        const value = document.data()?.value;
-        if (value === undefined) throw new Error(`Document ${document.id} has no value field.`);
-        if (!stateValueIsValid(document.id, value)) throw new Error(`Document ${document.id} has an invalid state shape.`);
+        const data = document.data() || {};
+        const value = data.value;
+        if (value === undefined) {
+          if (!OPTIONAL_STATE_KEYS.has(document.id)) {
+            throw new Error(`Document ${document.id} has no value field.`);
+          }
+          loaded.add(document.id);
+          repair.add(document.id);
+          console.warn(`[Firestore] Document ${document.id} is missing field "value"; retaining application settings defaults and scheduling a schema repair.`);
+          continue;
+        }
+        if (!stateValueIsValid(document.id, value)) {
+          if (!OPTIONAL_STATE_KEYS.has(document.id)) {
+            throw new Error(`Document ${document.id} has an invalid state shape.`);
+          }
+          loaded.add(document.id);
+          repair.add(document.id);
+          console.warn(`[Firestore] Document ${document.id} has an invalid "value" state shape; retaining application settings defaults and scheduling a schema repair.`);
+          continue;
+        }
         this[document.id] = value;
         loaded.add(document.id);
         console.info(`[Firestore] Loaded ${document.id}.`);
       }
       const missing = STATE_KEYS.filter((key) => !loaded.has(key));
-      if (missing.length > 0) {
-        console.info(`[Firestore] Initializing missing state documents: ${missing.join(', ')}.`);
-        await this.writeState(this.snapshot(missing));
+      const documentsToWrite = [...new Set([...missing, ...repair])];
+      if (documentsToWrite.length > 0) {
+        if (missing.length > 0) {
+          console.info(`[Firestore] Initializing missing state documents: ${missing.join(', ')}.`);
+        }
+        if (repair.size > 0) {
+          console.info(`[Firestore] Repairing optional state documents: ${[...repair].join(', ')}.`);
+        }
+        await this.writeState(this.snapshot(documentsToWrite));
       }
       this.lastPersistenceError = null;
       this.hydrated = true;
